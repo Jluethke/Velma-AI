@@ -5,6 +5,28 @@
 import { readFileSync, readdirSync, existsSync } from "fs";
 import { join } from "path";
 
+/**
+ * Contribution ownership, mirrored from the Atlas side (flow_ownership.py) and the
+ * on-chain split to come (SkillRegistry.owningOrg + Marketplace split router). A flow
+ * carries WHO owns it and, for a derivative, WHAT it was derived from, so that
+ * "what is the contributor's vs the company's" is deterministic, never argued after
+ * the fact. Absent fields mean a public, sole-creator flow (true of every OPEN flow),
+ * so the whole existing corpus is correct with no file rewrite.
+ */
+export interface ContributionPolicy {
+  /** basis points to the contributor leg; contributor_bps + company_bps === 10000 */
+  contributor_bps: number;
+  /** basis points assigned to the owning company */
+  company_bps: number;
+}
+
+export interface FlowContributor {
+  /** the contributor's id (wallet address or workspace id) */
+  id: string;
+  /** relative contribution weight (> 0); the contributor leg is split by weight */
+  weight: number;
+}
+
 export interface SkillManifest {
   name: string;
   version?: string;
@@ -16,6 +38,51 @@ export interface SkillManifest {
   description: string;
   price?: string;
   license?: string;
+  /** the company that owns this corporate flow; null/absent = public (no company leg) */
+  owning_org: string | null;
+  /** the flow this is a derivative of (fork/modify); null/absent = original */
+  parent_flow: string | null;
+  /** per-flow split override; null/absent = use the owning org's default policy */
+  contribution_policy: ContributionPolicy | null;
+  /** provenance: who contributed and their weight; [] = sole creator (the publisher) */
+  contributors: FlowContributor[];
+}
+
+const BPS_TOTAL = 10000;
+
+/** Coerce a manifest input/output/tag entry to a string key (some manifests carry objects). */
+function toKey(x: unknown): string {
+  if (typeof x === "string") return x;
+  if (x && typeof x === "object") {
+    const r = x as Record<string, unknown>;
+    return String(r.name ?? r.key ?? r.field ?? r.id ?? "");
+  }
+  return String(x ?? "");
+}
+
+/** Normalize a raw policy object into a valid ContributionPolicy, or null if absent/invalid. */
+export function normalizePolicy(raw: unknown): ContributionPolicy | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const c = Number(r.contributor_bps);
+  const k = Number(r.company_bps);
+  if (!Number.isFinite(c) || !Number.isFinite(k)) return null;
+  const cb = Math.round(c), kb = Math.round(k);
+  if (cb < 0 || kb < 0 || cb + kb !== BPS_TOTAL) return null;
+  return { contributor_bps: cb, company_bps: kb };
+}
+
+/** Normalize a raw contributors array: keep entries with a non-empty id and weight > 0. */
+export function normalizeContributors(raw: unknown): FlowContributor[] {
+  if (!Array.isArray(raw)) return [];
+  const out: FlowContributor[] = [];
+  for (const e of raw) {
+    if (!e || typeof e !== "object") continue;
+    const id = String((e as Record<string, unknown>).id ?? "").trim();
+    const weight = Number((e as Record<string, unknown>).weight);
+    if (id && Number.isFinite(weight) && weight > 0) out.push({ id, weight });
+  }
+  return out;
 }
 
 export interface ManifestIndex {
@@ -29,6 +96,8 @@ export interface ManifestIndex {
   tagIndex: Map<string, Set<string>>;
   /** Inverted index: domain -> set of skill names */
   domainIndex: Map<string, Set<string>>;
+  /** Inverted index: owning org -> set of corporate flow names it owns */
+  orgIndex: Map<string, Set<string>>;
 }
 
 /**
@@ -44,13 +113,19 @@ function loadManifestFull(marketplaceDir: string, skillName: string): SkillManif
         name: raw.name ?? skillName,
         version: raw.version,
         domain: raw.domain ?? "general",
-        tags: Array.isArray(raw.tags) ? raw.tags : [],
-        inputs: Array.isArray(raw.inputs) ? raw.inputs : [],
-        outputs: Array.isArray(raw.outputs) ? raw.outputs : [],
+        // Coerce to strings: the declared type is string[], but some real manifests
+        // carry structured entries here, which crashed the index's toLowerCase().
+        tags: Array.isArray(raw.tags) ? raw.tags.map(toKey) : [],
+        inputs: Array.isArray(raw.inputs) ? raw.inputs.map(toKey) : [],
+        outputs: Array.isArray(raw.outputs) ? raw.outputs.map(toKey) : [],
         execution_pattern: raw.execution_pattern ?? "orpa",
         description: raw.description ?? "",
         price: raw.price,
         license: raw.license,
+        owning_org: raw.owning_org ? String(raw.owning_org).trim() || null : null,
+        parent_flow: raw.parent_flow ? String(raw.parent_flow).trim() || null : null,
+        contribution_policy: normalizePolicy(raw.contribution_policy),
+        contributors: normalizeContributors(raw.contributors),
       };
     } catch { /* fall through */ }
   }
@@ -62,6 +137,10 @@ function loadManifestFull(marketplaceDir: string, skillName: string): SkillManif
     outputs: [],
     execution_pattern: "orpa",
     description: "",
+    owning_org: null,
+    parent_flow: null,
+    contribution_policy: null,
+    contributors: [],
   };
 }
 
@@ -76,6 +155,7 @@ export function buildManifestIndex(marketplaceDir: string): ManifestIndex {
     inputIndex: new Map(),
     tagIndex: new Map(),
     domainIndex: new Map(),
+    orgIndex: new Map(),
   };
 
   if (!existsSync(marketplaceDir)) return index;
@@ -114,6 +194,13 @@ export function buildManifestIndex(marketplaceDir: string): ManifestIndex {
     const domain = manifest.domain.toLowerCase();
     if (!index.domainIndex.has(domain)) index.domainIndex.set(domain, new Set());
     index.domainIndex.get(domain)!.add(skillName);
+
+    // Build owning-org index (corporate flows only; public flows have no owning_org)
+    if (manifest.owning_org) {
+      const org = manifest.owning_org.toLowerCase();
+      if (!index.orgIndex.has(org)) index.orgIndex.set(org, new Set());
+      index.orgIndex.get(org)!.add(skillName);
+    }
   }
 
   return index;

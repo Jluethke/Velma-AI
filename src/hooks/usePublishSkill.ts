@@ -25,8 +25,14 @@ export interface PublishSkillParams {
   licenseType: LicenseType;
   /** The actual skill content (skill.md + manifest) for content-addressing */
   content: string;
-  /** If this is a derivative, the original skill's on-chain ID */
+  /** If this is a derivative, the original skill's on-chain ID (the parent flow) */
   derivedFrom?: string;
+  /** Company that owns this corporate flow. Absent = public (no company assignment). */
+  owningOrg?: string;
+  /** Per-flow split override (basis points, sum 10000). Absent = use the org's default policy. */
+  contributionPolicy?: { contributorBps: number; companyBps: number };
+  /** Contribution provenance: who contributed and their weight. Absent = sole creator. */
+  contributors?: { id: string; weight: number }[];
 }
 
 export interface PublishResult {
@@ -34,6 +40,11 @@ export interface PublishResult {
   txHash: string;
   author: string;
   derivedFrom?: string;
+  /** Ownership captured at publish time; carried into the flow manifest and the
+   *  on-chain owning-org tag (SkillRegistry.owningOrg + Marketplace split router). */
+  owningOrg?: string;
+  contributionPolicy?: { contributorBps: number; companyBps: number };
+  contributors?: { id: string; weight: number }[];
 }
 
 export interface PublishState {
@@ -90,6 +101,9 @@ export function usePublishSkill() {
         txHash,
         author: address,
         derivedFrom: params.derivedFrom,
+        owningOrg: params.owningOrg,
+        contributionPolicy: params.contributionPolicy,
+        contributors: params.contributors,
       };
 
       setState({ status: 'confirmed', result });

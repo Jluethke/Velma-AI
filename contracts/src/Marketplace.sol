@@ -59,6 +59,8 @@ contract Marketplace is AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     bytes32 public constant RECORDER_ROLE = keccak256("RECORDER_ROLE");
+    /// @notice Role allowed to write a flow's royalty split (the graduation router).
+    bytes32 public constant SPLITTER_ROLE = keccak256("SPLITTER_ROLE");
 
     TrustToken public immutable trustToken;
     SkillRegistry public immutable skillRegistry;
@@ -109,6 +111,20 @@ contract Marketplace is AccessControl, ReentrancyGuard {
 
     // ── Royalties & Validator Rewards ──────────────────────────────────
 
+    // ── Contribution-ownership splits ───────────────────────────────────
+    // A corporate flow's CREATOR leg can be split among several payees (the
+    // contributor(s) + the owning company) per a pre-published policy. When a
+    // flow has a split, purchases accrue the creator leg into splitRoyalties
+    // per payee; a flow with NO split falls back to the single-creator path
+    // below, so every existing flow behaves exactly as before.
+
+    struct Payee { address payee; uint256 bps; }
+
+    /// @notice Royalty split per skillId (empty = single-creator fallback).
+    mapping(bytes32 => Payee[]) internal _splits;
+    /// @notice Accumulated royalties per skillId per split payee.
+    mapping(bytes32 => mapping(address => uint256)) public splitRoyalties;
+
     /// @notice Accumulated creator royalties per skillId.
     mapping(bytes32 => uint256) public creatorRoyalties;
     /// @notice Accumulated validator rewards per nodeId.
@@ -129,6 +145,7 @@ contract Marketplace is AccessControl, ReentrancyGuard {
     event FlowPurchased(bytes32 indexed skillId, address indexed buyer, uint256 price);
     event FreeFlowUsed(bytes32 indexed skillId, address indexed user, uint256 dailyUsed);
     event RoyaltiesClaimed(bytes32 indexed skillId, address indexed creator, uint256 amount);
+    event SplitsSet(bytes32 indexed skillId, uint256 payeeCount);
     event ValidatorRewardsClaimed(bytes32 indexed nodeId, address indexed owner, uint256 amount);
     event Subscribed(address indexed user, SubscriptionTier tier, uint256 expiresAt);
     event TreasuryUpdated(address newTreasury);
@@ -195,7 +212,11 @@ contract Marketplace is AccessControl, ReentrancyGuard {
         uint256 burnAmount      = price
             - creatorAmount - validatorAmount - treasuryAmount - communityAmount;
 
-        creatorRoyalties[skillId]  += creatorAmount;
+        // Accrue the creator leg. For a corporate flow with a recorded split, this
+        // distributes it across the contributor(s) + owning company per the published
+        // policy; otherwise it accrues to the single creator, exactly as before. Earned
+        // weight is registered in the community pool per payee at the moment of earning.
+        _accrueCreatorLeg(skillId, creatorAmount);
         _validatorPool[skillId]    += validatorAmount;
 
         IERC20(address(trustToken)).safeTransfer(treasury, treasuryAmount);
@@ -204,12 +225,6 @@ contract Marketplace is AccessControl, ReentrancyGuard {
         // Route purchase premium to community pool — earners receive this yield
         IERC20(address(trustToken)).approve(address(communityPool), communityAmount);
         communityPool.deposit(communityAmount);
-
-        // Register creator's earned weight in the community pool at the moment of earning.
-        // This means creators who publish popular flows accrue pool share automatically —
-        // they don't need to claim royalties first for the weight to count.
-        address creator = skillRegistry.creatorOf(skillId);
-        communityPool.notifyEarned(creator, creatorAmount);
 
         hasPurchased[msg.sender][skillId] = true;
         purchaseCountOf[msg.sender]++;
@@ -347,6 +362,54 @@ contract Marketplace is AccessControl, ReentrancyGuard {
     }
 
     /**
+     * @notice Write a flow's royalty split: the payees of its creator leg and their bps.
+     * @dev Role-guarded (the graduation router / admin). bps must total 10000. Replaces any
+     *      prior split for the flow. Setting an empty split is not allowed — to keep the
+     *      single-creator behaviour, simply never call this for that flow.
+     * @param skillId The flow whose creator leg is split.
+     * @param payees  The addresses that share the creator leg (contributor(s) + owning company).
+     * @param bps     Each payee's basis points of the creator leg; must sum to 10000.
+     */
+    function setSplits(
+        bytes32 skillId,
+        address[] calldata payees,
+        uint256[] calldata bps
+    ) external onlyRole(SPLITTER_ROLE) {
+        require(payees.length == bps.length && payees.length > 0, "Marketplace: bad splits");
+        uint256 sum;
+        delete _splits[skillId];
+        for (uint256 i = 0; i < payees.length; i++) {
+            require(payees[i] != address(0), "Marketplace: zero payee");
+            require(bps[i] > 0, "Marketplace: zero bps");
+            sum += bps[i];
+            _splits[skillId].push(Payee({ payee: payees[i], bps: bps[i] }));
+        }
+        require(sum == BPS_DENOMINATOR, "Marketplace: splits must total 10000");
+        emit SplitsSet(skillId, payees.length);
+    }
+
+    /**
+     * @notice Claim your accumulated share of a split flow's creator leg.
+     * @param skillId The flow to claim from.
+     */
+    function claimSplitRoyalties(bytes32 skillId) external nonReentrant {
+        uint256 amount = splitRoyalties[skillId][msg.sender];
+        require(amount > 0, "Marketplace: no royalties");
+
+        splitRoyalties[skillId][msg.sender] = 0;
+        IERC20(address(trustToken)).safeTransfer(msg.sender, amount);
+
+        emit RoyaltiesClaimed(skillId, msg.sender, amount);
+    }
+
+    /**
+     * @notice Read a flow's royalty split (empty = single-creator fallback).
+     */
+    function splitsOf(bytes32 skillId) external view returns (Payee[] memory) {
+        return _splits[skillId];
+    }
+
+    /**
      * @notice Claim accumulated validator rewards for a node.
      * @param nodeId The validator node to claim for.
      */
@@ -416,6 +479,29 @@ contract Marketplace is AccessControl, ReentrancyGuard {
     }
 
     // ── Internal ───────────────────────────────────────────────────────
+
+    /// @dev Accrue the creator leg. With a recorded split, distribute it across the payees
+    ///      per their bps (the last payee absorbs rounding dust); without one, accrue to the
+    ///      single creator. Register each earner's weight in the community pool at this moment.
+    function _accrueCreatorLeg(bytes32 skillId, uint256 creatorAmount) internal {
+        Payee[] storage sp = _splits[skillId];
+        if (sp.length == 0) {
+            creatorRoyalties[skillId] += creatorAmount;
+            address creator = skillRegistry.creatorOf(skillId);
+            communityPool.notifyEarned(creator, creatorAmount);
+            return;
+        }
+        uint256 distributed;
+        uint256 n = sp.length;
+        for (uint256 i = 0; i < n; i++) {
+            uint256 share = (i == n - 1)
+                ? creatorAmount - distributed                       // last payee absorbs dust
+                : (creatorAmount * sp[i].bps) / BPS_DENOMINATOR;
+            distributed += share;
+            splitRoyalties[skillId][sp[i].payee] += share;
+            communityPool.notifyEarned(sp[i].payee, share);
+        }
+    }
 
     /// @dev Increment daily usage counter. Reverts if over limit or subscription expired.
     function _incrementDailyUsage(address user) internal {

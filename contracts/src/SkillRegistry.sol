@@ -43,12 +43,31 @@ contract SkillRegistry is Ownable {
     mapping(bytes32 => SkillRecord) internal _skills;
     bytes32[] public skillIds;
 
+    // ── Contribution ownership (corporate flows + derivatives) ──────────
+    // A flow may be owned by a company (owningOrg) and may be a derivative of a
+    // parent flow. A per-flow policy can override the owning org's default split.
+    // Absent (0x0 / unset) means a public, original, sole-creator flow — true of
+    // every flow registered by the existing registerSkill path, so nothing breaks.
+
+    uint256 public constant OWNERSHIP_BPS_DENOMINATOR = 10000;
+
+    struct FlowPolicy { uint256 contributorBps; uint256 companyBps; bool set; }
+
+    /// @notice Company that owns a corporate flow. 0x0 = public (no company leg).
+    mapping(bytes32 => address) public owningOrgOf;
+    /// @notice The flow this one is a derivative of. 0x0 = original.
+    mapping(bytes32 => bytes32) public parentSkillOf;
+    /// @notice Per-flow split override. If unset, the owning org's default policy applies.
+    mapping(bytes32 => FlowPolicy) internal _flowPolicy;
+
     // ── Events ─────────────────────────────────────────────────────────
 
     event SkillRegistered(bytes32 indexed skillId, address indexed creator, string name, string ipfsCid);
     event SkillUpdated(bytes32 indexed skillId, uint256 version, string newIpfsCid, uint256 newPrice);
     event SkillDeactivated(bytes32 indexed skillId);
     event SkillStatsUpdated(bytes32 indexed skillId, uint256 totalValidations, uint256 successRate);
+    event SkillOwnershipTagged(bytes32 indexed skillId, address indexed owningOrg, bytes32 indexed parentSkillId);
+    event FlowPolicySet(bytes32 indexed skillId, uint256 contributorBps, uint256 companyBps);
 
     constructor() Ownable(msg.sender) {}
 
@@ -174,6 +193,56 @@ contract SkillRegistry is Ownable {
         s.totalValidations = totalValidations;
         s.successRate = successRate;
         emit SkillStatsUpdated(skillId, totalValidations, successRate);
+    }
+
+    // ── Contribution ownership ─────────────────────────────────────────
+
+    /**
+     * @notice Tag a flow's owning company and its parent (for a derivative). Creator only,
+     *         once. A public, original flow simply never calls this.
+     * @param skillId       The flow to tag.
+     * @param owningOrg     The company that owns this corporate flow (0x0 for public).
+     * @param parentSkillId The flow this is a derivative of (0x0 for an original).
+     */
+    function tagOwnership(bytes32 skillId, address owningOrg, bytes32 parentSkillId) external {
+        SkillRecord storage s = _skills[skillId];
+        require(s.createdAt > 0, "SkillRegistry: unknown skill");
+        require(s.creator == msg.sender, "SkillRegistry: not creator");
+        require(
+            owningOrgOf[skillId] == address(0) && parentSkillOf[skillId] == bytes32(0),
+            "SkillRegistry: ownership already tagged"
+        );
+        owningOrgOf[skillId]   = owningOrg;
+        parentSkillOf[skillId] = parentSkillId;
+        emit SkillOwnershipTagged(skillId, owningOrg, parentSkillId);
+    }
+
+    /**
+     * @notice Set a per-flow split override. Creator only. contributorBps + companyBps == 10000.
+     *         If never set, the owning org's default policy (OrgRegistry) applies off-chain.
+     */
+    function setFlowPolicy(bytes32 skillId, uint256 contributorBps, uint256 companyBps) external {
+        SkillRecord storage s = _skills[skillId];
+        require(s.createdAt > 0, "SkillRegistry: unknown skill");
+        require(s.creator == msg.sender, "SkillRegistry: not creator");
+        require(
+            contributorBps + companyBps == OWNERSHIP_BPS_DENOMINATOR,
+            "SkillRegistry: bps must total 10000"
+        );
+        _flowPolicy[skillId] = FlowPolicy({contributorBps: contributorBps, companyBps: companyBps, set: true});
+        emit FlowPolicySet(skillId, contributorBps, companyBps);
+    }
+
+    /**
+     * @notice Read a flow's per-flow policy override. `set` is false when none was set.
+     */
+    function flowPolicyOf(bytes32 skillId) external view returns (
+        uint256 contributorBps,
+        uint256 companyBps,
+        bool set
+    ) {
+        FlowPolicy storage p = _flowPolicy[skillId];
+        return (p.contributorBps, p.companyBps, p.set);
     }
 
     // ── Views ──────────────────────────────────────────────────────────
